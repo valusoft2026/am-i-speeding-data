@@ -1,73 +1,67 @@
 name: Build road files
 
+# Runs every day but only rebuilds states whose file is older than 25 days, up to 17 per run
+# (see plan.py). So the monthly refresh happens in stages over about three days, and a state
+# that Geofabrik turned away is retried automatically the next day. Each finished state is
+# published right away to the single "roads" release the app downloads from.
 on:
   schedule:
-    - cron: "17 7 3 * *"     # 3rd of every month, 07:17 UTC
+    - cron: "17 7 * * *"      # daily, 07:17 UTC
   workflow_dispatch:          # "Run workflow" button on GitHub
+    inputs:
+      states:
+        description: 'Blank = whatever is due. "all", or codes like "VA MD" to rebuild now.'
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
+concurrency:
+  group: roads                # one run at a time
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      states: ${{ steps.p.outputs.states }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make sure the "roads" release exists
+        run: |
+          if ! gh release view roads >/dev/null 2>&1; then
+            # First run: start the rolling release from the newest dated one, so nothing is lost.
+            OLD=$(gh release list --limit 50 --json tagName --jq '.[].tagName' | grep '^roads-' | sort -r | head -1)
+            mkdir -p seed
+            gh release download "$OLD" -D seed
+            gh release create roads seed/* --title "Road data" --latest \
+              --notes "Speed-limit, speed-camera and plate-reader road files for every state, refreshed in stages each month. Data © OpenStreetMap contributors, ODbL; Chicago and DC cameras from city open data."
+            gh release list --limit 50 --json tagName --jq '.[].tagName' | grep '^roads-' \
+              | xargs -r -I{} gh release delete {} --yes --cleanup-tag
+          fi
+      - id: p
+        env:
+          FORCE: ${{ inputs.states }}
+        run: |
+          gh release download roads -p manifest.json -O manifest.json --clobber || true
+          echo "states=$(python3 plan.py manifest.json)" >> "$GITHUB_OUTPUT"
+          echo "Due: $(python3 plan.py manifest.json)"
+
   build:
+    needs: plan
+    if: needs.plan.outputs.states != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
       fail-fast: false
-      max-parallel: 4         # be polite to Geofabrik's free servers
+      max-parallel: 3         # be polite to Geofabrik's free servers
       matrix:
-        state:
-          - AL:alabama
-          - AK:alaska
-          - AZ:arizona
-          - AR:arkansas
-          - CA:california
-          - CO:colorado
-          - CT:connecticut
-          - DE:delaware
-          - DC:district-of-columbia
-          - FL:florida
-          - GA:georgia
-          - HI:hawaii
-          - ID:idaho
-          - IL:illinois
-          - IN:indiana
-          - IA:iowa
-          - KS:kansas
-          - KY:kentucky
-          - LA:louisiana
-          - ME:maine
-          - MD:maryland
-          - MA:massachusetts
-          - MI:michigan
-          - MN:minnesota
-          - MS:mississippi
-          - MO:missouri
-          - MT:montana
-          - NE:nebraska
-          - NV:nevada
-          - NH:new-hampshire
-          - NJ:new-jersey
-          - NM:new-mexico
-          - NY:new-york
-          - NC:north-carolina
-          - ND:north-dakota
-          - OH:ohio
-          - OK:oklahoma
-          - OR:oregon
-          - PA:pennsylvania
-          - RI:rhode-island
-          - SC:south-carolina
-          - SD:south-dakota
-          - TN:tennessee
-          - TX:texas
-          - UT:utah
-          - VT:vermont
-          - VA:virginia
-          - WA:washington
-          - WV:west-virginia
-          - WI:wisconsin
-          - WY:wyoming
+        state: ${{ fromJSON(needs.plan.outputs.states) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -83,50 +77,31 @@ jobs:
           CODE="${{ matrix.state }}"; NAME="${CODE#*:}"; CODE="${CODE%%:*}"
           echo "CODE=$CODE" >> "$GITHUB_ENV"
           PY=python ./build.sh "$CODE" "$NAME"
+      - name: Publish this state
+        run: |
+          F="out/$CODE.sqlite.gz"
+          gh release upload roads "$F" --clobber
+          python3 -c "import json,hashlib,os,sys; f=sys.argv[1]; json.dump({'bytes':os.path.getsize(f),'sha256':hashlib.sha256(open(f,'rb').read()).hexdigest(),**json.load(open(sys.argv[2]))},open(sys.argv[3],'w'))" \
+            "$F" "out/$CODE.meta" "out/$CODE.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: road-${{ env.CODE }}
-          path: out/${{ env.CODE }}.sqlite.gz
+          name: meta-${{ env.CODE }}
+          path: out/${{ env.CODE }}.json
           retention-days: 3
 
-  release:
-    needs: build              # only publishes if every state built
+  manifest:
+    needs: [plan, build]
+    if: always() && needs.plan.outputs.states != '[]'   # record whatever finished, even if some failed
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          path: out
+          path: meta
+          pattern: meta-*
           merge-multiple: true
-      - name: Write manifest
+      - name: Update manifest
         run: |
-          cd out
-          python3 - <<'EOF'
-          import hashlib, json, os, datetime
-          files = sorted(f for f in os.listdir('.') if f.endswith('.sqlite.gz'))
-          m = {
-            "built_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "schema": 5,
-            "attribution": "© OpenStreetMap contributors, ODbL",
-            "states": {
-              f.split('.')[0]: {
-                "file": f,
-                "bytes": os.path.getsize(f),
-                "sha256": hashlib.sha256(open(f, 'rb').read()).hexdigest(),
-              } for f in files
-            },
-          }
-          json.dump(m, open('manifest.json', 'w'), indent=1)
-          print(len(files), "states")
-          EOF
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          TAG="roads-$(date -u +%Y%m%d-%H%M)"
-          gh release create "$TAG" out/* --title "Road data $(date -u +%Y-%m-%d)" \
-            --notes "Speed-limit and speed-camera road files for all states. Data © OpenStreetMap contributors, ODbL; Chicago and DC cameras from city open data." --latest
-          # keep only the newest 3 road releases
-          gh release list --limit 100 --json tagName --jq '.[].tagName' \
-            | grep '^roads-' | sort -r | tail -n +4 \
-            | xargs -r -I{} gh release delete {} --yes --cleanup-tag
+          gh release download roads -p manifest.json -O manifest.json --clobber || true
+          python3 manifest.py manifest.json meta
+          gh release upload roads manifest.json --clobber

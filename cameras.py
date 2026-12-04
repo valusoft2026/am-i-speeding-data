@@ -8,6 +8,8 @@ Sources:
   * City open data where it's published as a dataset (public records):
       IL: City of Chicago, Speed Camera Locations
       DC: DC Government, Automated Safety Cameras (speed only, fixed and active)
+  * Flock Safety license plate readers: OpenStreetMap nodes tagged surveillance:type=ALPR whose
+    manufacturer/brand/operator mentions Flock (mapped largely by DeFlock volunteers)
 A city camera replaces any OpenStreetMap camera within 40 m of it. A failed city download just
 leaves the OpenStreetMap cameras.
 
@@ -57,8 +59,15 @@ class Cams(osmium.SimpleHandler):
     def __init__(self):
         super().__init__()
         self.out = []
+        self.readers = []  # Flock Safety license plate readers
 
     def node(self, n):
+        if n.tags.get("surveillance:type") == "ALPR":
+            maker = f"{n.tags.get('manufacturer', '')} {n.tags.get('brand', '')} {n.tags.get('operator', '')}"
+            if "flock" in maker.lower():
+                self.readers.append((n.location.lat, n.location.lon,
+                                     parse_dir(n.tags.get("direction") or n.tags.get("camera:direction"))))
+            return
         if n.tags.get("highway") != "speed_camera":
             return
         self.out.append((n.location.lat, n.location.lon,
@@ -152,11 +161,21 @@ def main():
         CREATE INDEX cameras_lat ON cameras(lat);
     """)
     db.executemany("INSERT INTO cameras(lat,lon,dir,mph,src,note) VALUES(?,?,?,?,?,?)", rows)
+    # Flock Safety license plate readers mapped in OpenStreetMap (DeFlock volunteers).
+    db.executescript("""
+        DROP TABLE IF EXISTS plate_readers;
+        CREATE TABLE plate_readers(id INTEGER PRIMARY KEY, lat REAL NOT NULL, lon REAL NOT NULL,
+            dir INTEGER NOT NULL DEFAULT -1);
+        CREATE INDEX plate_readers_lat ON plate_readers(lat);
+    """)
+    db.executemany("INSERT INTO plate_readers(lat,lon,dir) VALUES(?,?,?)", h.readers)
     db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)", [
-        ("cameras", str(len(rows))), ("camera_credit", ", ".join(credits)), ("schema", "5")])
+        ("cameras", str(len(rows))), ("camera_credit", ", ".join(credits)),
+        ("plate_readers", str(len(h.readers))), ("schema", "6")])
     db.commit()
     db.close()
-    print(f"{state}: {len(rows)} speed cameras ({len(osm)} OpenStreetMap, {len(city)} city data)")
+    print(f"{state}: {len(rows)} speed cameras ({len(osm)} OpenStreetMap, {len(city)} city data), "
+          f"{len(h.readers)} Flock plate readers")
 
 
 if __name__ == "__main__":
